@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use crate::commands::AppState;
+use crate::llm::{self, LmConfig, truncate_for_log};
 
-/// Максимальная сторона изображения, отправляемого в LMStudio.
+/// Максимальная сторона изображения, отправляемого модели.
 /// Большие webp/png с диска кладут локальный сервер (connection reset),
 /// поэтому пережимаем до разумного размера — это ещё и ускоряет vision-инференс.
 const MAX_IMAGE_SIDE: u32 = 1280;
@@ -99,7 +100,7 @@ pub fn organizer_list_images(folder: String) -> Result<Vec<ImageFile>, String> {
     Ok(result)
 }
 
-/// Спрашивает у LMStudio (vision) — в какую из папок отнести картинку
+/// Спрашивает у модели (vision) — в какую из папок отнести картинку
 #[tauri::command]
 pub async fn organizer_classify_image(
     state: State<'_, AppState>,
@@ -114,16 +115,9 @@ pub async fn organizer_classify_image(
     }
 
     // Параметры берём из общих настроек, но позволяем переопределить
-    let (model, temperature, image_mode, lm_token, lm_integrations) = {
-        let s = state.settings.lock().map_err(|e| e.to_string())?;
-        let m = model_override
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| s.lmstudio_model.clone());
-        let t = temperature_override.unwrap_or(s.temperature);
-        (m, t, s.image_transmission_mode.clone(), s.lmstudio_token.clone(), s.lmstudio_integrations.clone())
-    };
+    let cfg = LmConfig::load(&state)?.with_overrides(model_override, temperature_override);
 
-    let data_uri = if image_mode == "path" {
+    let data_url = if cfg.image_mode == "path" {
         String::new()
     } else {
         let raw_bytes = std::fs::read(&file_path)
@@ -155,92 +149,20 @@ pub async fn organizer_classify_image(
         "Проанализируй изображение и выбери одну папку. Верни строго формат <folder>...</folder>."
             .to_string();
 
-    if image_mode == "mixed" || image_mode == "path" {
+    if cfg.image_mode == "mixed" || cfg.image_mode == "path" {
         user_text = format!("{}\n\nURL\\Path images: {}", user_text, file_path);
-    }
-
-    let mut content_array = vec![serde_json::json!({"type": "text", "content": user_text})];
-    if image_mode != "path" {
-        content_array.push(serde_json::json!({"type": "image", "data_url": data_uri}));
-    }
-
-    let mut body = serde_json::json!({
-        "model": model,
-        "system_prompt": system_prompt,
-        "input": content_array,
-        "temperature": temperature,
-    });
-
-
-    if !lm_integrations.trim().is_empty() {
-        match serde_json::from_str::<serde_json::Value>(&lm_integrations) {
-            Ok(parsed) => {
-                if parsed.is_array() {
-                    body["integrations"] = parsed;
-                } else {
-                    return Err(format!("Поле Интеграции должно быть JSON массивом: {}", lm_integrations));
-                }
-            }
-            Err(e) => {
-                return Err(format!("Ошибка парсинга JSON в поле Интеграции: {}\nПроверьте, что все ключи в двойных кавычках!", e));
-            }
-        }
     }
 
     let client = state.client();
     println!(
         "[organizer] classify {} (model={}, temperature={}, folders={:?})",
-        file_path, model, temperature, folders
+        file_path, cfg.model, cfg.temperature, folders
     );
 
-    let mut req = client.post("http://localhost:1234/api/v1/chat")
-        .json(&body);
-    if !lm_token.is_empty() {
-        req = req.bearer_auth(&lm_token);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка соединения с LMStudio: {}", e))?;
-
-    let status = resp.status();
-    let body_text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Ошибка чтения тела ответа LMStudio: {}", e))?;
-
-    println!(
-        "[organizer] LMStudio status={} body={}",
-        status,
-        truncate_for_log(&body_text, 1500)
-    );
-
-    if !status.is_success() {
-        return Err(format!(
-            "LMStudio вернул HTTP {}: {}",
-            status,
-            truncate_for_log(&body_text, 500)
-        ));
-    }
-
-    let json: serde_json::Value = serde_json::from_str(&body_text)
-        .map_err(|e| format!("Не JSON в ответе LMStudio ({}): {}", e, truncate_for_log(&body_text, 500)))?;
-
-    let mut raw = String::new();
-    if let Some(arr) = json["output"].as_array() {
-        for item in arr {
-            if let Some(c) = item["content"].as_str() {
-                raw.push_str(c);
-            }
-        }
-    }
+    let raw = llm::chat(&client, &cfg, &system_prompt, &user_text, &data_url, &file_path).await?;
 
     if raw.trim().is_empty() {
-        return Err(format!(
-            "LMStudio вернула пустой ответ. Полный JSON: {}",
-            truncate_for_log(&body_text, 1500)
-        ));
+        return Err("Модель вернула пустой ответ.".into());
     }
 
     let parsed = parse_folder(&raw, &folders);
@@ -257,7 +179,7 @@ pub async fn organizer_classify_image(
     })
 }
 
-/// Просит модель LMStudio предложить набор целевых папок исходя из правил пользователя.
+/// Просит модель предложить набор целевых папок исходя из правил пользователя.
 /// Это «безмолвная» эмуляция MCP-инструмента: модель обязана вернуть JSON-массив строк,
 /// обёрнутый тегом `<folders>…</folders>`.
 #[tauri::command]
@@ -273,97 +195,21 @@ pub async fn organizer_generate_folders(
         return Err("Опишите правила классификации, чтобы модель смогла предложить папки.".into());
     }
 
-    let (model, temperature, lm_token, lm_integrations) = {
-        let s = state.settings.lock().map_err(|e| e.to_string())?;
-        let m = model_override
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| s.lmstudio_model.clone());
-        let t = temperature_override.unwrap_or(s.temperature);
-        (m, t, s.lmstudio_token.clone(), s.lmstudio_integrations.clone())
-    };
+    let cfg = LmConfig::load(&state)?.with_overrides(model_override, temperature_override);
 
     let system_prompt = build_folders_system_prompt(&existing_folders, trimmed_rules);
     let user_text = "Сгенерируй список целевых папок согласно правилам. Верни строго формат <folders>[…]</folders>.".to_string();
 
-    let mut body = serde_json::json!({
-        "model": model,
-        "system_prompt": system_prompt,
-        "input": [
-            { "type": "text", "content": user_text }
-        ],
-        "temperature": temperature,
-    });
-
-
-    if !lm_integrations.trim().is_empty() {
-        match serde_json::from_str::<serde_json::Value>(&lm_integrations) {
-            Ok(parsed) => {
-                if parsed.is_array() {
-                    body["integrations"] = parsed;
-                } else {
-                    return Err(format!("Поле Интеграции должно быть JSON массивом: {}", lm_integrations));
-                }
-            }
-            Err(e) => {
-                return Err(format!("Ошибка парсинга JSON в поле Интеграции: {}\nПроверьте, что все ключи в двойных кавычках!", e));
-            }
-        }
-    }
-
     let client = state.client();
     println!(
         "[organizer] generate folders (model={}, temperature={}, existing={:?})",
-        model, temperature, existing_folders
+        cfg.model, cfg.temperature, existing_folders
     );
 
-    let mut req = client.post("http://localhost:1234/api/v1/chat")
-        .json(&body);
-    if !lm_token.is_empty() {
-        req = req.bearer_auth(&lm_token);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка соединения с LMStudio: {}", e))?;
-
-    let status = resp.status();
-    let body_text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Ошибка чтения тела ответа LMStudio: {}", e))?;
-
-    println!(
-        "[organizer] generate folders LMStudio status={} body={}",
-        status,
-        truncate_for_log(&body_text, 1500)
-    );
-
-    if !status.is_success() {
-        return Err(format!(
-            "LMStudio вернул HTTP {}: {}",
-            status,
-            truncate_for_log(&body_text, 500)
-        ));
-    }
-
-    let json: serde_json::Value = serde_json::from_str(&body_text)
-        .map_err(|e| format!("Не JSON в ответе LMStudio ({}): {}", e, truncate_for_log(&body_text, 500)))?;
-
-    let mut raw = String::new();
-    if let Some(arr) = json["output"].as_array() {
-        for item in arr {
-            if let Some(c) = item["content"].as_str() {
-                raw.push_str(c);
-            }
-        }
-    }
+    let raw = llm::chat(&client, &cfg, &system_prompt, &user_text, "", "").await?;
 
     if raw.trim().is_empty() {
-        return Err(format!(
-            "LMStudio вернула пустой ответ. Полный JSON: {}",
-            truncate_for_log(&body_text, 1500)
-        ));
+        return Err("Модель вернула пустой ответ.".into());
     }
 
     let folders = parse_folders(&raw)
@@ -504,15 +350,6 @@ fn prepare_image_jpeg_with(bytes: &[u8], max_side: u32, quality: u8) -> Result<V
         .map_err(|e| format!("кодирование JPEG не удалось: {}", e))?;
 
     Ok(out)
-}
-
-fn truncate_for_log(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max_chars).collect();
-    out.push_str("…[truncated]");
-    out
 }
 
 /// Удаляет недопустимые в имени папки символы Windows/POSIX, схлопывает пробелы.

@@ -165,22 +165,54 @@
           </n-tab-pane>
 
           <n-tab-pane name="model" tab="Модель">
-            <n-alert type="info" title="LM Studio" style="margin-bottom: 16px">
+            <n-form-item label="Провайдер">
+              <n-radio-group v-model:value="appStore.settings.provider">
+                <n-space>
+                  <n-radio value="lmstudio">LM Studio</n-radio>
+                  <n-radio value="strata">Strata</n-radio>
+                </n-space>
+              </n-radio-group>
+              <template #feedback>
+                Оба работают локально и должны держать vision-модель. Выбор действует
+                сразу на всё: генерацию описаний, авто-ревью и сортировку в
+                «Организаторе».
+              </template>
+            </n-form-item>
+
+            <n-alert
+              v-if="isStrata"
+              class="model-alert"
+              type="info"
+              title="Strata"
+            >
+              Strata должна быть запущена. Адрес и ключ берутся из её окна: порт
+              и ключ выдаются заново при каждом запуске, поэтому после
+              перезапуска их нужно обновить и нажать «Сохранить».
+            </n-alert>
+            <n-alert
+              v-else
+              class="model-alert"
+              type="info"
+              title="LM Studio"
+            >
               LM Studio должен быть запущен на порту 1234, а модель —
               поддерживать vision. Рекомендуемая:
               <strong>google/gemma-4-31b</strong>.
             </n-alert>
 
-            <n-form-item label="Модель" path="lmstudioModel">
+            <n-form-item label="Модель" :path="modelField">
               <n-auto-complete
-                v-model:value="appStore.settings.lmstudioModel"
+                v-model:value="modelDraft"
                 :options="modelOptions"
                 :loading="loadingModels"
-                placeholder="google/gemma-3-12b"
+                :placeholder="modelPlaceholder"
                 clearable
                 :get-show="() => true"
                 @focus="handleModelsFetch"
               />
+              <template #feedback>
+                Список моделей приходит с запущенного провайдера по клику в поле.
+              </template>
             </n-form-item>
 
             <n-form-item label="Температура генерации" path="temperature">
@@ -217,39 +249,71 @@
                 </n-space>
               </n-radio-group>
               <template #feedback>
-                Base64 отправляет само изображение, URL работает быстрее,
-                смешанный режим передаёт и то и другое.
+                Base64 — самое надёжное. «Только URL» быстрее: Strata скачивает
+                картинку сама, а LM Studio видит лишь путь в тексте. Смешанный
+                режим передаёт и то и другое.
               </template>
             </n-form-item>
 
-            <n-form-item
-              label="Токен LM Studio (опционально)"
-              path="lmstudioToken"
-            >
-              <n-input
-                v-model:value="appStore.settings.lmstudioToken"
-                type="password"
-                placeholder="sk-..."
-                show-password-on="click"
-                clearable
-              />
-              <template #feedback>
-                Нужен для MCP-инструментов в LM Studio
-              </template>
-            </n-form-item>
+            <template v-if="isStrata">
+              <n-form-item label="Адрес Strata" path="strataBaseUrl">
+                <n-input
+                  v-model:value="appStore.settings.strataBaseUrl"
+                  placeholder="http://127.0.0.1:47831/v1"
+                  clearable
+                />
+                <template #feedback>
+                  Базовый адрес API из окна Strata, `/v1` можно не дописывать.
+                </template>
+              </n-form-item>
 
-            <n-form-item label="Интеграции (JSON)" path="lmstudioIntegrations">
-              <n-input
-                v-model:value="appStore.settings.lmstudioIntegrations"
-                type="textarea"
-                :autosize="{ minRows: 3, maxRows: 10 }"
-                placeholder='[{ "type": "plugin", "id": "mcp/имя", "allowed_tools": ["инструмент"] }]'
-              />
-              <template #feedback>
-                JSON-массив интеграций, уходит в поле `integrations` API LM
-                Studio.
-              </template>
-            </n-form-item>
+              <n-form-item label="Токен Strata" path="strataToken">
+                <n-input
+                  v-model:value="appStore.settings.strataToken"
+                  type="password"
+                  placeholder="sk-strata-..."
+                  show-password-on="click"
+                  clearable
+                />
+                <template #feedback>
+                  Ключ из окна Strata: без него сервер отвечает 401.
+                </template>
+              </n-form-item>
+            </template>
+
+            <template v-else>
+              <n-form-item
+                label="Токен LM Studio (опционально)"
+                path="lmstudioToken"
+              >
+                <n-input
+                  v-model:value="appStore.settings.lmstudioToken"
+                  type="password"
+                  placeholder="sk-..."
+                  show-password-on="click"
+                  clearable
+                />
+                <template #feedback>
+                  Нужен для MCP-инструментов в LM Studio
+                </template>
+              </n-form-item>
+
+              <n-form-item
+                label="Интеграции (JSON)"
+                path="lmstudioIntegrations"
+              >
+                <n-input
+                  v-model:value="appStore.settings.lmstudioIntegrations"
+                  type="textarea"
+                  :autosize="{ minRows: 3, maxRows: 10 }"
+                  placeholder='[{ "type": "plugin", "id": "mcp/имя", "allowed_tools": ["инструмент"] }]'
+                />
+                <template #feedback>
+                  JSON-массив интеграций, уходит в поле `integrations` API LM
+                  Studio.
+                </template>
+              </n-form-item>
+            </template>
           </n-tab-pane>
 
           <n-tab-pane name="run" tab="Обработка">
@@ -451,6 +515,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings } from "@/stores/app";
 import {
   useAppStore,
+  toBackendSettings,
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_REVIEW_PROMPT,
   DEFAULT_REVIEW_RETRIES,
@@ -459,14 +524,44 @@ import {
   DEFAULT_SAVE_DELAY_MAX_SEC,
   DEFAULT_PREFETCH_COUNT,
   DEFAULT_MAX_SAVES_PER_RUN,
+  DEFAULT_STRATA_BASE_URL,
+  DEFAULT_STRATA_MODEL,
 } from "@/stores/app";
-import { useLmstudioModels } from "@/composables/useLmstudioModels";
+import { useModels } from "@/composables/useModels";
 
 const message = useMessage();
 const dialog = useDialog();
 const themeVars = useThemeVars();
 const appStore = useAppStore();
-const { loadingModels, modelOptions, handleModelsFetch } = useLmstudioModels();
+const { loadingModels, modelOptions, handleModelsFetch } = useModels(() => ({
+  provider: appStore.settings.provider,
+  baseUrl: appStore.settings.strataBaseUrl,
+  token: appStore.settings.strataToken,
+}));
+const isStrata = computed(() => appStore.settings.provider === "strata");
+
+// Модель у провайдеров своя: поле одно, а пишет в ключ выбранного провайдера
+const modelDraft = computed<string>({
+  get: () =>
+    isStrata.value
+      ? appStore.settings.strataModel
+      : appStore.settings.lmstudioModel,
+  set: (value) => {
+    if (isStrata.value) {
+      appStore.settings.strataModel = value;
+    } else {
+      appStore.settings.lmstudioModel = value;
+    }
+  },
+});
+
+const modelField = computed(() =>
+  isStrata.value ? "strataModel" : "lmstudioModel",
+);
+const modelPlaceholder = computed(() =>
+  isStrata.value ? DEFAULT_STRATA_MODEL : "google/gemma-3-12b",
+);
+
 const formRef = ref<FormInst | null>(null);
 const activeTab = ref("vk");
 const saving = ref(false);
@@ -518,6 +613,9 @@ interface VkError {
 }
 
 onMounted(handleModelsFetch);
+
+// Список моделей принадлежит провайдеру: при переключении тянем заново
+watch(() => appStore.settings.provider, handleModelsFetch);
 
 // Альбомы и статус относятся к прежнему токену, с новым они уже неправда
 watch(
@@ -589,20 +687,7 @@ async function handleSave(): Promise<boolean> {
       reviewPromptDraft.value.trim() || DEFAULT_REVIEW_PROMPT;
     const reviewPromptToStore =
       reviewPrompt === DEFAULT_REVIEW_PROMPT ? "" : reviewPrompt;
-    await invoke("save_settings", {
-      settings: {
-        vk_token: s.vkToken,
-        vk_album_id: s.vkAlbumId,
-        vk_owner_id: s.vkOwnerId,
-        lmstudio_model: s.lmstudioModel,
-        lmstudio_token: s.lmstudioToken || "",
-        process_with_caption: !!s.processPhotosWithCaption,
-        rev_order: !!s.revOrder,
-        temperature: s.temperature ?? 1.1,
-        image_transmission_mode: s.imageTransmissionMode ?? "direct",
-        lmstudio_integrations: s.lmstudioIntegrations ?? "",
-      },
-    });
+    await invoke("save_settings", { settings: toBackendSettings(s) });
     appStore.saveSettings({
       ...s,
       systemPrompt: systemPromptToStore,
@@ -650,8 +735,12 @@ function handleReset(): void {
     vkToken: "",
     vkAlbumId: "",
     vkOwnerId: "",
+    provider: "lmstudio",
     lmstudioModel: "google/gemma-3-12b",
     lmstudioToken: "",
+    strataBaseUrl: DEFAULT_STRATA_BASE_URL,
+    strataToken: "",
+    strataModel: DEFAULT_STRATA_MODEL,
     imageTransmissionMode: "direct",
     processingMode: appStore.settings.processingMode,
     systemPrompt: "",
@@ -684,8 +773,12 @@ function snapshotOf(
     settings.vkAppId ?? "",
     settings.vkAlbumId,
     settings.vkOwnerId,
+    settings.provider,
     settings.lmstudioModel,
     settings.lmstudioToken ?? "",
+    settings.strataModel,
+    settings.strataBaseUrl ?? DEFAULT_STRATA_BASE_URL,
+    settings.strataToken ?? "",
     settings.lmstudioIntegrations ?? "",
     settings.imageTransmissionMode ?? "direct",
     settings.processingMode,
@@ -724,7 +817,7 @@ function confirmLeave(): Promise<boolean> {
     dialog.warning({
       title: "Настройки не сохранены",
       content:
-        "Изменения останутся только в форме: приложение обращается к VK и LM Studio с последними сохранёнными настройками.",
+        "Изменения останутся только в форме: приложение обращается к VK и модели с последними сохранёнными настройками.",
       positiveText: "Сохранить и выйти",
       negativeText: "Выйти без сохранения",
       onPositiveClick: async () => {
@@ -915,6 +1008,12 @@ async function handleAlbumsFetch(): Promise<void> {
 // Подсказка под полем иначе упирается в заголовок следующего
 :deep(.n-form-item-feedback-wrapper) {
   padding-bottom: $spacing-xs;
+}
+
+// Алерт провайдера идёт сразу после подсказки «Провайдер»: держим тот же
+// отступ, что между полями формы
+.model-alert {
+  margin: $spacing-lg 0 $spacing-md;
 }
 
 .slider-row {

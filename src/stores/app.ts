@@ -68,6 +68,16 @@ export const DEFAULT_REVIEW_TEMPERATURE = 0.3;
 export const DEFAULT_PREFETCH_COUNT = 1;
 export const DEFAULT_MAX_SAVES_PER_RUN = 50;
 
+/**
+ * Провайдер модели: локальный LM Studio (порт 1234) или локальный Strata
+ * (OpenAI-совместимый API). Оба должны поддерживать vision.
+ */
+export type LmProvider = 'lmstudio' | 'strata';
+
+/** Strata выдаёт новый порт при каждом запуске, поэтому адрес можно поменять в настройках */
+export const DEFAULT_STRATA_BASE_URL = 'http://127.0.0.1:47831/v1';
+export const DEFAULT_STRATA_MODEL = 'swift-iq3_s';
+
 /** Приложение «vk.com»: его ID подставляется в окно входа по умолчанию */
 export const DEFAULT_VK_APP_ID = '6287487';
 
@@ -77,8 +87,14 @@ export interface AppSettings {
   vkAppId?: string;
   vkAlbumId: string;
   vkOwnerId: string;
+  provider: LmProvider;
   lmstudioModel: string;
   lmstudioToken?: string;
+  /** Strata: базовый адрес API вида http://127.0.0.1:порт/v1, `/v1` можно не дописывать */
+  strataBaseUrl?: string;
+  /** Strata: ключ из окна приложения, без него сервер отвечает 401 */
+  strataToken?: string;
+  strataModel: string;
   processingMode: 'auto' | 'manual';
   systemPrompt: string;
   processPhotosWithCaption?: boolean;
@@ -94,6 +110,47 @@ export interface AppSettings {
   saveDelayMaxSec?: number;
   prefetchCount?: number;
   maxSavesPerRun?: number;
+}
+
+/** Те же настройки в том виде, как их ждёт Rust-команда `save_settings` */
+export interface BackendAppSettings {
+  vk_token: string;
+  vk_album_id: string;
+  vk_owner_id: string;
+  provider: LmProvider;
+  lmstudio_model: string;
+  lmstudio_token: string;
+  strata_base_url: string;
+  strata_token: string;
+  strata_model: string;
+  process_with_caption: boolean;
+  rev_order: boolean;
+  temperature: number;
+  image_transmission_mode: string;
+  lmstudio_integrations: string;
+}
+
+/**
+ * Готовит настройки для Rust: он живёт своими значениями и узнаёт о новых только
+ * из `save_settings`, а форма и localStorage могут содержать незнакомые поля.
+ */
+export function toBackendSettings(s: AppSettings): BackendAppSettings {
+  return {
+    vk_token: s.vkToken,
+    vk_album_id: s.vkAlbumId,
+    vk_owner_id: s.vkOwnerId,
+    provider: s.provider,
+    lmstudio_model: s.lmstudioModel,
+    lmstudio_token: s.lmstudioToken ?? '',
+    strata_base_url: s.strataBaseUrl ?? DEFAULT_STRATA_BASE_URL,
+    strata_token: s.strataToken ?? '',
+    strata_model: s.strataModel,
+    process_with_caption: !!s.processPhotosWithCaption,
+    rev_order: s.revOrder !== false,
+    temperature: s.temperature ?? 1.1,
+    image_transmission_mode: s.imageTransmissionMode ?? 'direct',
+    lmstudio_integrations: s.lmstudioIntegrations ?? '',
+  };
 }
 
 // Вердикт автоматического ревью, приходит из Rust
@@ -116,8 +173,12 @@ export const useAppStore = defineStore('app', () => {
     vkAppId: DEFAULT_VK_APP_ID,
     vkAlbumId: '',
     vkOwnerId: '',
+    provider: 'lmstudio',
     lmstudioModel: 'zai-org/glm-4.6v-flash',
     lmstudioToken: '',
+    strataBaseUrl: DEFAULT_STRATA_BASE_URL,
+    strataToken: '',
+    strataModel: DEFAULT_STRATA_MODEL,
     processingMode: 'auto',
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     processPhotosWithCaption: false,
@@ -701,6 +762,10 @@ export const useAppStore = defineStore('app', () => {
       }
 
       ctx.store.settings.vkAppId ??= DEFAULT_VK_APP_ID;
+      ctx.store.settings.provider ??= 'lmstudio';
+      ctx.store.settings.strataBaseUrl ??= DEFAULT_STRATA_BASE_URL;
+      ctx.store.settings.strataToken ??= '';
+      ctx.store.settings.strataModel ??= DEFAULT_STRATA_MODEL;
       ctx.store.settings.autoReviewEnabled ??= false;
       ctx.store.settings.reviewPrompt ??= '';
       ctx.store.settings.reviewMaxRetries ??= DEFAULT_REVIEW_RETRIES;

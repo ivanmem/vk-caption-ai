@@ -32,7 +32,7 @@ export interface OrganizerSettings {
   userPrompt: string;
   /** Список целевых папок — БЕЗ дублирования внутри userPrompt */
   folders: string[];
-  /** Переопределение модели LMStudio (пусто = брать из общих настроек) */
+  /** Переопределение модели (пусто = брать из общих настроек) */
   modelOverride: string;
   /** Переопределение температуры (null = брать из общих настроек) */
   temperatureOverride: number | null;
@@ -234,7 +234,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
    * Контроллер прерывания для текущей выполняемой задачи. Позволяет
    * мгновенно отменить ожидание `invoke(...)` (классификация изображения
    * может идти десятки секунд — нет смысла ждать её завершения после клика
-   * «Остановить»). Сам HTTP-запрос к LMStudio при этом доедет в фоне,
+   * «Остановить»). Сам HTTP-запрос к провайдеру при этом доедет в фоне,
    * но его результат будет проигнорирован.
    */
   const abortController = ref<AbortController | null>(null);
@@ -795,7 +795,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
           image.raw = result.raw;
           tAfterApplyRaw = performance.now();
           // ВНИМАНИЕ: сюда раньше валились console.log с полным `result.raw` (часто
-          // десятки KB reasoning_content от LMStudio). Каждый такой лог в WebView2
+          // десятки KB reasoning_content от провайдера). Каждый такой лог в WebView2
           // DevTools синхронно блокирует UI на сотни мс — это и был один из главных
           // источников лагов. Теперь логируем кратко: только длину сырого ответа
           // и подобранную папку. Если нужен полный raw для отладки — он лежит

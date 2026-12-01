@@ -2,7 +2,7 @@ import type { PhotoTask } from '@/stores/app';
 
 /**
  * Заранее готовит описания для следующих фото, пока пользователь думает над текущим.
- * Задачи выстроены в цепочку: LM Studio получает запросы по одному и не делит видеокарту.
+ * Задачи выстроены в цепочку: провайдер получает запросы по одному и не делит видеокарту.
  */
 export function useCaptionPrefetch(produce: (photo: PhotoTask) => Promise<string>) {
   const cache = new Map<number, Promise<string>>();
@@ -34,7 +34,7 @@ export function useCaptionPrefetch(produce: (photo: PhotoTask) => Promise<string
   }
 
   // Цепочку не трогаем: уже запущенный запрос продолжает выполняться, и новые задачи
-  // должны встать за ним, иначе LM Studio получит два запроса разом
+  // должны встать за ним, иначе провайдер получит два запроса разом
   function clear(): void {
     cache.clear();
   }

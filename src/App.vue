@@ -63,7 +63,7 @@ import {
 } from 'naive-ui';
 import { MoonOutline as MoonIcon, SunnyOutline as SunIcon } from '@vicons/ionicons5';
 import { useThemeStore } from '@/stores/theme';
-import { useAppStore } from '@/stores/app';
+import { useAppStore, toBackendSettings } from '@/stores/app';
 import { invoke } from '@tauri-apps/api/core';
 
 const route = useRoute();
@@ -83,20 +83,7 @@ onMounted(async () => {
 
   if (s.vkToken) {
     try {
-      await invoke('save_settings', {
-        settings: {
-          vk_token: s.vkToken,
-          vk_album_id: s.vkAlbumId,
-          vk_owner_id: s.vkOwnerId,
-          lmstudio_model: s.lmstudioModel,
-          lmstudio_token: s.lmstudioToken || "",
-          process_with_caption: !!s.processPhotosWithCaption,
-          rev_order: s.revOrder !== false,
-          temperature: s.temperature ?? 1.1,
-          image_transmission_mode: s.imageTransmissionMode ?? "direct",
-          lmstudio_integrations: s.lmstudioIntegrations ?? "",
-        },
-      });
+      await invoke('save_settings', { settings: toBackendSettings(s) });
     } catch (e) {
       console.error('Failed to sync settings to Rust:', e);
     }

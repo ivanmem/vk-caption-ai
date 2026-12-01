@@ -16,7 +16,7 @@
 
         <n-space vertical size="large">
           <n-alert type="info" :show-icon="true">
-            Локальная сортировка: модель LMStudio (vision) смотрит на каждый файл и
+            Локальная сортировка: выбранная модель (vision) смотрит на каждый файл и
             сама раскладывает его по подпапкам. Задачи в очереди справа выполняются
             <strong>последовательно</strong>: следующая <em>idle</em>-задача стартует автоматически.
           </n-alert>
@@ -238,7 +238,7 @@
                 <n-collapse>
                   <n-collapse-item title="Параметры модели" name="model">
                     <n-space vertical>
-                      <n-form-item label="Модель LMStudio (переопределить)" :show-feedback="false">
+                      <n-form-item label="Модель (переопределить)" :show-feedback="false">
                         <n-auto-complete
                             v-model:value="settings.modelOverride"
                             :options="modelOptions"
@@ -387,7 +387,7 @@
                 <n-collapse>
                   <n-collapse-item title="Параметры модели (шаблон)" name="template-model">
                     <n-space vertical>
-                      <n-form-item label="Модель LMStudio (переопределить)" :show-feedback="false">
+                      <n-form-item label="Модель (переопределить)" :show-feedback="false">
                         <n-auto-complete
                             v-model:value="templateSettings.modelOverride"
                             :options="modelOptions"
@@ -766,11 +766,15 @@ import {
   useOrganizerStore
 } from '@/stores/organizer';
 import OrganizerImageItem from './OrganizerImageItem.vue';
-import { useLmstudioModels } from '@/composables/useLmstudioModels';
+import { useAppStore } from '@/stores/app';
+import { useModels } from '@/composables/useModels';
 
 const message = useMessage();
 const organizerStore = useOrganizerStore();
-const { loadingModels, modelOptions, handleModelsFetch } = useLmstudioModels();
+const appStore = useAppStore();
+const { loadingModels, modelOptions, handleModelsFetch } = useModels(() => ({
+  provider: appStore.settings.provider,
+}));
 const {
   settings, templateSettings, effectiveSettings, images, isProcessing, isRunningActive, isGeneratingFolders,
   stats, progress, activeImage, currentIndex,
@@ -1247,7 +1251,7 @@ function pluralizeTasks(n: number): string {
   padding: $spacing-lg;
   overflow-y: auto;
 
-  // Когда модель занята обработкой, GPU расходуется LMStudio.
+  // Когда модель занята обработкой, GPU расходуется провайдером.
   // Чтобы не воровать у компоновщика последние крохи кадров,
   // глушим все CSS-переходы и анимации внутри страницы.
   // Это не отменяет реактивные обновления Vue — только их визуальное «приплытие».

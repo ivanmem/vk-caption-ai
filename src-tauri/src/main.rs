@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod commands;
+mod llm;
 mod organizer;
 
 use commands::{AppSettings, AppState};
@@ -36,7 +37,7 @@ fn main() {
             commands::generate_caption,
             commands::review_caption,
             commands::save_photo_caption,
-            commands::list_lmstudio_models,
+            commands::list_models,
             organizer::organizer_list_images,
             organizer::organizer_classify_image,
             organizer::organizer_generate_folders,

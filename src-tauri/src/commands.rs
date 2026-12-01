@@ -5,16 +5,27 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_store::StoreExt;
 
-
+use crate::llm::{self, LmConfig, LmProvider, DEFAULT_STRATA_BASE_URL, DEFAULT_STRATA_MODEL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub vk_token: String,
     pub vk_album_id: String,
     pub vk_owner_id: String,
+    /// Какую модель спрашивать: локальный LM Studio или локальный Strata
+    #[serde(default)]
+    pub provider: LmProvider,
     pub lmstudio_model: String,
     #[serde(default)]
     pub lmstudio_token: String,
+    /// Strata: базовый адрес OpenAI-совместимого API. Порт Strata выдаёт новый
+    /// при каждом запуске, поэтому адрес живёт в настройках.
+    #[serde(default = "default_strata_base_url")]
+    pub strata_base_url: String,
+    #[serde(default)]
+    pub strata_token: String,
+    #[serde(default = "default_strata_model")]
+    pub strata_model: String,
     #[serde(default)]
     pub process_with_caption: bool,
     #[serde(default = "default_true")]
@@ -35,6 +46,13 @@ fn default_image_mode() -> String {
     "direct".to_string()
 }
 
+fn default_strata_base_url() -> String {
+    DEFAULT_STRATA_BASE_URL.to_string()
+}
+
+fn default_strata_model() -> String {
+    DEFAULT_STRATA_MODEL.to_string()
+}
 
 fn default_true() -> bool {
     true
@@ -46,8 +64,12 @@ impl Default for AppSettings {
             vk_token: String::new(),
             vk_album_id: String::new(),
             vk_owner_id: String::new(),
+            provider: LmProvider::default(),
             lmstudio_model: "google/gemma-3-12b".to_string(),
             lmstudio_token: String::new(),
+            strata_base_url: DEFAULT_STRATA_BASE_URL.to_string(),
+            strata_token: String::new(),
+            strata_model: DEFAULT_STRATA_MODEL.to_string(),
             process_with_caption: false,
             rev_order: true,
             temperature: 1.1,
@@ -89,19 +111,6 @@ pub struct AppState {
     /// Последняя скачанная картинка (url, data-url): одно и то же фото уходит в модель
     /// несколько раз — генерация, ревью, перегенерация
     pub last_image: Mutex<Option<(String, String)>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelInfo {
-    pub id: String,
-    pub object: String,
-    pub owned_by: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelsResponse {
-    pub data: Vec<ModelInfo>,
-    pub object: String,
 }
 
 /// reqwest без этого не шлёт User-Agent вовсе, а безымянный клиент, выкачивающий
@@ -303,28 +312,6 @@ pub async fn load_photos_without_caption(state: State<'_, AppState>) -> Result<V
     Ok(photos)
 }
 
-/// Настройки обращения к LM Studio, общие для генерации и ревью описаний.
-struct LmConfig {
-    model: String,
-    temperature: f32,
-    image_mode: String,
-    token: String,
-    integrations: String,
-}
-
-impl LmConfig {
-    fn load(state: &State<'_, AppState>) -> Result<Self, String> {
-        let s = state.settings.lock().map_err(|e| e.to_string())?;
-        Ok(Self {
-            model: s.lmstudio_model.clone(),
-            temperature: s.temperature,
-            image_mode: s.image_transmission_mode.clone(),
-            token: s.lmstudio_token.clone(),
-            integrations: s.lmstudio_integrations.clone(),
-        })
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptionReview {
     pub ok: bool,
@@ -363,7 +350,7 @@ pub async fn generate_caption(state: State<'_, AppState>, image_url: String, sys
             user_text = format!("{}\n\nURL\\Path images: {}", user_text, image_url);
         }
 
-        let raw = lm_chat(&client, &cfg, &system_msg, &user_text, &image_content_url).await?;
+        let raw = llm::chat(&client, &cfg, &system_msg, &user_text, &image_content_url, &image_url).await?;
         let caption = parse_caption(&raw);
 
     if !caption.is_empty() && caption.contains('"') {
@@ -388,7 +375,7 @@ pub async fn review_caption(
     temperature: f32,
 ) -> Result<CaptionReview, String> {
     // Ревью должно быть предсказуемым, поэтому температура своя, не как у генерации
-    let cfg = LmConfig { temperature, ..LmConfig::load(&state)? };
+    let cfg = LmConfig::load(&state)?.with_overrides(None, Some(temperature));
     let client = state.client();
     let image_content_url = fetch_image_data_url(&state, &image_url, &cfg.image_mode).await?;
 
@@ -405,7 +392,7 @@ pub async fn review_caption(
         user_text = format!("{}\n\nURL\\Path images: {}", user_text, image_url);
     }
 
-    let raw = lm_chat(&client, &cfg, &review_prompt, &user_text, &image_content_url).await?;
+    let raw = llm::chat(&client, &cfg, &review_prompt, &user_text, &image_content_url, &image_url).await?;
     println!("[review] ответ модели: {}", raw);
 
     let review = parse_review(&raw);
@@ -427,34 +414,21 @@ pub async fn save_photo_caption(state: State<'_, AppState>, photo_id: u64, owner
     Ok(())
 }
 
+/// Список моделей для подсказок в поле «Модель». Провайдер, адрес и токен приходят
+/// из формы настроек: их могли сменить и не нажать «Сохранить».
 #[tauri::command]
-pub async fn list_lmstudio_models(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let client = state.client();
-    let lm_token = {
+pub async fn list_models(
+    state: State<'_, AppState>,
+    provider: LmProvider,
+    base_url: Option<String>,
+    token: Option<String>,
+) -> Result<Vec<String>, String> {
+    let cfg = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        s.lmstudio_token.clone()
+        LmConfig::for_browsing(&s, provider, base_url.as_deref(), token.as_deref())
     };
-    
-    let mut req = client.get("http://localhost:1234/v1/models");
-    if !lm_token.is_empty() {
-        req = req.bearer_auth(&lm_token);
-    }
-    
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка подключения к LMStudio: {}", e))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!("LMStudio вернул ошибку {}: {}", status, err_body));
-    }
-
-    let json: ModelsResponse = resp.json().await
-        .map_err(|e| format!("Ошибка парсинга ответа от LMStudio: {}", e))?;
-
-    Ok(json.data.into_iter().map(|m| m.id).collect())
+    llm::list_models(&state.client(), &cfg).await
 }
 
 /// Скачивает картинку и кодирует её в data-URL. В режиме "path" модель получает только ссылку.
@@ -482,49 +456,6 @@ async fn fetch_image_data_url(state: &State<'_, AppState>, image_url: &str, imag
     *cached = Some((image_url.to_string(), data_url.clone()));
 
     Ok(data_url)
-}
-
-/// Один запрос к LM Studio. Пустой image_data_url означает запрос без картинки.
-async fn lm_chat(client: &Client, cfg: &LmConfig, system_prompt: &str, user_text: &str, image_data_url: &str) -> Result<String, String> {
-    let mut content_array = vec![serde_json::json!({"type": "text", "content": user_text})];
-    if !image_data_url.is_empty() {
-        content_array.push(serde_json::json!({"type": "image", "data_url": image_data_url}));
-    }
-
-    let mut body = serde_json::json!({
-        "model": cfg.model,
-        "system_prompt": system_prompt,
-        "input": content_array,
-        "temperature": cfg.temperature,
-    });
-
-    if !cfg.integrations.trim().is_empty() {
-        let parsed = serde_json::from_str::<serde_json::Value>(&cfg.integrations)
-            .map_err(|e| format!("Ошибка парсинга JSON в поле Интеграции: {}\nПроверьте, что все ключи в двойных кавычках!", e))?;
-        if !parsed.is_array() {
-            return Err(format!("Поле Интеграции должно быть JSON массивом: {}", cfg.integrations));
-        }
-        body["integrations"] = parsed;
-    }
-
-    let mut req = client.post("http://localhost:1234/api/v1/chat").json(&body);
-    if !cfg.token.is_empty() {
-        req = req.bearer_auth(&cfg.token);
-    }
-
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-
-    let mut raw = String::new();
-    if let Some(arr) = json["output"].as_array() {
-        for item in arr {
-            if let Some(c) = item["content"].as_str() {
-                raw.push_str(c);
-            }
-        }
-    }
-
-    Ok(raw)
 }
 
 /// Разбирает вердикт ревью. Непонятный ответ не должен останавливать конвейер,
