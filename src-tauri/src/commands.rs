@@ -12,14 +12,14 @@ pub struct AppSettings {
     pub vk_token: String,
     pub vk_album_id: String,
     pub vk_owner_id: String,
-    /// Какую модель спрашивать: локальный LM Studio или локальный Strata
+    /// Какую модель спрашивать: LM Studio или Strata
     #[serde(default)]
     pub provider: LmProvider,
     pub lmstudio_model: String,
     #[serde(default)]
     pub lmstudio_token: String,
-    /// Strata: базовый адрес OpenAI-совместимого API. Порт Strata выдаёт новый
-    /// при каждом запуске, поэтому адрес живёт в настройках.
+    /// Strata: базовый адрес OpenAI-совместимого API. Стандартный захардкожен,
+    /// но в настройках можно указать другой
     #[serde(default = "default_strata_base_url")]
     pub strata_base_url: String,
     #[serde(default)]

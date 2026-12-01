@@ -7,13 +7,13 @@ use crate::commands::{AppSettings, AppState};
 /// LM Studio всегда сидит на этом порту, его адрес не настраивается
 const LMSTUDIO_BASE_URL: &str = "http://localhost:1234";
 
-/// Strata выдаёт новый порт при каждом запуске, поэтому адрес живёт в настройках
+/// Стандартный адрес Strata, в настройках можно указать другой
 pub const DEFAULT_STRATA_BASE_URL: &str = "http://127.0.0.1:47831/v1";
 
 /// Проверенная vision-модель Strata, с неё начинаем
 pub const DEFAULT_STRATA_MODEL: &str = "swift-iq3_s";
 
-/// Локальный LM Studio (свой API `/api/v1/chat`) или локальный Strata
+/// LM Studio (свой API `/api/v1/chat`) или Strata
 /// (OpenAI-совместимый `/v1/chat/completions`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,7 +34,8 @@ impl LmProvider {
 }
 
 /// Что нужно одному запросу к модели: адрес, модель, температура, токен и способ
-/// передать картинку. Поле «Интеграции» понимает только LM Studio.
+/// передать картинку. Поле «Интеграции» - параметр запроса LM Studio; Strata
+/// подключает MCP сама на своей стороне, как OpenCode.
 #[derive(Debug, Clone)]
 pub struct LmConfig {
     pub provider: LmProvider,

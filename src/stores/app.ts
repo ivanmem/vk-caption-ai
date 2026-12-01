@@ -69,12 +69,12 @@ export const DEFAULT_PREFETCH_COUNT = 1;
 export const DEFAULT_MAX_SAVES_PER_RUN = 50;
 
 /**
- * Провайдер модели: локальный LM Studio (порт 1234) или локальный Strata
- * (OpenAI-совместимый API). Оба должны поддерживать vision.
+ * Провайдер модели: LM Studio (порт 1234) или Strata (OpenAI-совместимый API).
+ * Оба должны поддерживать vision.
  */
 export type LmProvider = 'lmstudio' | 'strata';
 
-/** Strata выдаёт новый порт при каждом запуске, поэтому адрес можно поменять в настройках */
+/** Адрес Strata по умолчанию, в настройках можно указать другой */
 export const DEFAULT_STRATA_BASE_URL = 'http://127.0.0.1:47831/v1';
 export const DEFAULT_STRATA_MODEL = 'swift-iq3_s';
 
