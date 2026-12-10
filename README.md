@@ -311,28 +311,23 @@ src-tauri/
 ## Сборка релиза
 
 ```bash
-npm run tauri:build
+npm run release -- --patch
 ```
 
-Результат - NSIS-установщик `VK Caption AI_<version>_x64-setup.exe` в
-`src-tauri/target/release/bundle/nsis/`. Версия в имени файла берётся из
-`package.json` (`"version": "../package.json"` в `tauri.conf.json`), но её надо
-держать в ногу и в `src-tauri/Cargo.toml` (она видна в свойствах exe), поэтому
-поднимать версию нужно в обоих файлах. Версия в `package.json` - полный semver
-(`0.8.0`, не `0.8`), иначе tauri не соберётся.
+Без `--yes` скрипт только показывает план. С `--yes` он сам:
 
-Порядок выпуска версии:
+- поднимет версию в `package.json` и `src-tauri/Cargo.toml`, обновит lock-файлы;
+- прогонит `npm run build` и `cargo test`;
+- соберёт NSIS-установщик и переименует его в `VK.Caption.AI_<версия>_x64-setup.exe`;
+- закоммитит `release: <версия>`, поставит тег и запушит `main` с тегом;
+- создаст GitHub Release с заметками.
 
-```bash
-# 1. поднять версию в package.json и src-tauri/Cargo.toml, закоммитить и поставить тег
-git commit -am "release: 0.8.0" && git tag 0.8.0 && git push origin main --follow-tags
+Флаги: `--patch` (по умолчанию), `--minor`, `--major`, `--version X.Y.Z`,
+`--notes <файл>`, `--yes`. Заметки без файла генерирует GitHub из коммитов.
 
-# 2. собрать установщик
-npm run tauri:build
+Требования к запуску: чистое дерево, ветка `main`, одинаковые версии в
+`package.json` и `src-tauri/Cargo.toml`, авторизованный `gh`.
 
-# 3. переименовать установщик в форму с точками (как в прошлых релизах)
-#    и выложить релиз; метка после # - подпись вместо имени файла
-gh release create 0.8.0 \
-  "src-tauri/target/release/bundle/nsis/VK.Caption.AI_0.8.0_x64-setup.exe#VK Caption AI 0.8.0 (установщик для Windows x64)" \
-  --title "VK Caption AI 0.8.0" --notes "..."
-```
+Tauri кладёт установщик в `src-tauri/target/release/bundle/nsis/` под именем
+`VK Caption AI_<версия>_x64-setup.exe`; в релиз уходит форма с точками.
+
