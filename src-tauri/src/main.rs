@@ -17,11 +17,15 @@ fn main() {
             // Восстанавливаем настройки из store при старте
             if let Some(store) = app.get_store("settings") {
                 if let Some(val) = store.get("app_settings") {
-                    if let Ok(loaded) = serde_json::from_value::<AppSettings>(val) {
-                        let state = app.state::<AppState>();
-                        if let Ok(mut s) = state.settings.lock() {
-                            *s = loaded;
+                    match serde_json::from_value::<AppSettings>(val) {
+                        Ok(loaded) => {
+                            let state = app.state::<AppState>();
+                            if let Ok(mut s) = state.settings.lock() {
+                                *s = loaded;
+                            }
                         }
+                        // Консоли у GUI-процесса нет: это лог для разработчика
+                        Err(e) => eprintln!("[settings] не удалось разобрать сохранённые настройки: {e}"),
                     }
                 }
             }

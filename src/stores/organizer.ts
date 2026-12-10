@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref, toRaw, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { isAbortError, makeAbortError } from '@/utils/abort';
 
 // ─────────────────────────── Типы ───────────────────────────
 
@@ -280,13 +281,9 @@ export const useOrganizerStore = defineStore('organizer', () => {
   });
 
   const templateSettings = computed<OrganizerSettings>(() => {
-    const name = activeTemplateName.value;
-    if (!templates.value[name]) {
-      console.warn('[Organizer] Active template missing, recreating:', name);
-      templates.value[name] = createDefaultSettings();
-    }
-
-    return templates.value[name];
+    // Активный шаблон гарантирован при восстановлении; никаких мутаций
+    // внутри computed - только чтение
+    return templates.value[activeTemplateName.value] ?? templates.value[DEFAULT_TEMPLATE_NAME];
   });
 
   /**
@@ -378,14 +375,17 @@ export const useOrganizerStore = defineStore('organizer', () => {
       return;
     }
 
-    delete templates.value[name];
-
+    // Материализуем итоговый конфиг в задачах, пока шаблон ещё существует:
+    // иначе после удаления задача в snapshot-режиме потеряет значения из шаблона
     for (const task of tasks.value) {
       if (task.templateName === name && task.useTemplate) {
+        task.config = resolveTaskConfig(task);
         task.useTemplate = false;
         task.templateBaseline = null;
       }
     }
+
+    delete templates.value[name];
 
     if (activeTemplateName.value === name) {
       activeTemplateName.value = DEFAULT_TEMPLATE_NAME;
@@ -1178,21 +1178,25 @@ function sanitizePersistedState(state: PersistedStateShape): PersistedStateShape
   let touchedTasks = 0;
   let touchedImages = 0;
 
+  state.templates = normalizeTemplates(state.templates);
+  if (!state.templates[state.activeTemplateName]) {
+    console.warn('[Organizer] activeTemplateName points to a missing template, resetting:', state.activeTemplateName);
+    state.activeTemplateName = DEFAULT_TEMPLATE_NAME;
+  }
 
+  const tasks: OrganizerTask[] = [];
+  for (const raw of state.tasks) {
+    const task = normalizeTask(raw);
+    if (!task) {
+      continue;
+    }
 
-  for (const task of state.tasks) {
-    task.useTemplate = Boolean(task.useTemplate);
     if (task.useTemplate) {
       if (!task.templateName || !state.templates[task.templateName]) {
         task.templateName = state.activeTemplateName;
       }
 
-      const hasPersistedBaseline = task.templateBaseline !== null && task.templateBaseline !== undefined;
-      task.templateBaseline = hasPersistedBaseline
-        ? cloneSettings(task.templateBaseline as OrganizerSettings)
-        : cloneSettings(task.config);
-
-
+      task.templateBaseline ??= cloneSettings(task.config);
     } else {
       task.templateBaseline = null;
     }
@@ -1211,17 +1215,21 @@ function sanitizePersistedState(state: PersistedStateShape): PersistedStateShape
       }
     }
 
-    // currentIndex после прерывания может торчать на «следующем непросчитанном» —
+    // currentIndex после прерывания может торчать на «следующем непросчитанном» -
     // визуально это нормально, но защитим от выхода за границы массива.
     if (task.currentIndex < 0) {
       task.currentIndex = 0;
     } else if (task.images.length > 0 && task.currentIndex >= task.images.length) {
       task.currentIndex = task.images.length - 1;
     }
+
+    tasks.push(task);
   }
 
+  state.tasks = tasks;
+
   // Если активная задача указывает в пустоту (например, её удалили в другой
-  // вкладке или хранилище повреждено) — закроем форму на «шаблон».
+  // вкладке или хранилище повреждено) - закроем форму на «шаблон».
   if (state.activeTaskId && !state.tasks.some((t) => t.id === state.activeTaskId)) {
     console.warn('[Organizer] activeTaskId points to a missing task, resetting:', state.activeTaskId);
     state.activeTaskId = null;
@@ -1234,6 +1242,95 @@ function sanitizePersistedState(state: PersistedStateShape): PersistedStateShape
   }
 
   return state;
+}
+
+/** Текущая схема настроек поверх сохранённых значений: недостающие поля получают дефолт. */
+function normalizeSettings(value: unknown): OrganizerSettings {
+  const defaults = createDefaultSettings();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return defaults;
+  }
+
+  const src = value as Partial<Record<keyof OrganizerSettings, unknown>>;
+
+  return {
+    sourceFolder: typeof src.sourceFolder === 'string' ? src.sourceFolder : defaults.sourceFolder,
+    destinationFolder: typeof src.destinationFolder === 'string' ? src.destinationFolder : defaults.destinationFolder,
+    userPrompt: typeof src.userPrompt === 'string' ? src.userPrompt : defaults.userPrompt,
+    folders: Array.isArray(src.folders)
+      ? src.folders.filter((f): f is string => typeof f === 'string')
+      : defaults.folders,
+    modelOverride: typeof src.modelOverride === 'string' ? src.modelOverride : defaults.modelOverride,
+    temperatureOverride: typeof src.temperatureOverride === 'number' ? src.temperatureOverride : defaults.temperatureOverride,
+    moveSkippedToUnsorted: typeof src.moveSkippedToUnsorted === 'boolean'
+      ? src.moveSkippedToUnsorted
+      : defaults.moveSkippedToUnsorted,
+    unsortedFolderName: typeof src.unsortedFolderName === 'string'
+      ? src.unsortedFolderName
+      : defaults.unsortedFolderName,
+  };
+}
+
+function normalizeTemplates(value: unknown): Record<string, OrganizerSettings> {
+  const out: Record<string, OrganizerSettings> = {};
+  if (value && typeof value === 'object') {
+    for (const [name, cfg] of Object.entries(value)) {
+      if (cfg && typeof cfg === 'object') {
+        out[name] = normalizeSettings(cfg);
+      }
+    }
+  }
+
+  if (!out[DEFAULT_TEMPLATE_NAME]) {
+    out[DEFAULT_TEMPLATE_NAME] = createDefaultSettings();
+  }
+
+  return out;
+}
+
+/** Задача из localStorage: только объекты, остальные поля - дефолты текущей схемы. */
+function normalizeTask(value: unknown): OrganizerTask | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
+  }
+
+  const src = value as Partial<OrganizerTask>;
+  const config = normalizeSettings(src.config);
+  const stats = src.stats && typeof src.stats === 'object' ? src.stats : null;
+
+  return {
+    id: typeof src.id === 'string' ? src.id : createId(),
+    label: typeof src.label === 'string' ? src.label : deriveTaskLabel(config, 0),
+    templateName: typeof src.templateName === 'string' ? src.templateName : null,
+    useTemplate: Boolean(src.useTemplate),
+    templateBaseline: src.templateBaseline && typeof src.templateBaseline === 'object'
+      ? normalizeSettings(src.templateBaseline)
+      : null,
+    config,
+    images: Array.isArray(src.images)
+      ? src.images.filter((img): img is OrganizerImage => !!img && typeof img === 'object')
+      : [],
+    stats: {
+      total: stats && typeof stats.total === 'number' ? stats.total : 0,
+      moved: stats && typeof stats.moved === 'number' ? stats.moved : 0,
+      skipped: stats && typeof stats.skipped === 'number' ? stats.skipped : 0,
+      failed: stats && typeof stats.failed === 'number' ? stats.failed : 0,
+    },
+    currentIndex: typeof src.currentIndex === 'number' ? src.currentIndex : 0,
+    status: isTaskStatus(src.status) ? src.status : 'idle',
+    createdAt: typeof src.createdAt === 'number' ? src.createdAt : Date.now(),
+    startedAt: typeof src.startedAt === 'number' ? src.startedAt : null,
+    finishedAt: typeof src.finishedAt === 'number' ? src.finishedAt : null,
+    errorMessage: typeof src.errorMessage === 'string' ? src.errorMessage : null,
+  };
+}
+
+function isTaskStatus(value: unknown): value is OrganizerTaskStatus {
+  return value === 'idle'
+    || value === 'processing'
+    || value === 'done'
+    || value === 'cancelled'
+    || value === 'error';
 }
 
 /**
@@ -1302,25 +1399,6 @@ function isSettingsValueEqual<K extends OrganizerSettingsOverrideKey>(
   }
 
   return left === right;
-}
-
-/**
- * Сентинельная ошибка отмены. Используем именно `DOMException` с именем
- * `AbortError` — это та же конвенция, что у `fetch` / стандартных Web API,
- * её легко узнать через `isAbortError`.
- */
-function makeAbortError(): Error {
-  if (typeof DOMException === 'function') {
-    return new DOMException('Operation aborted', 'AbortError');
-  }
-
-  const err = new Error('Operation aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function isAbortError(err: unknown): boolean {
-  return err instanceof Error && err.name === 'AbortError';
 }
 
 function isFatalImageModelError(message: string): boolean {

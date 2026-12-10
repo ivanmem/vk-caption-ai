@@ -1,4 +1,5 @@
 import type { PhotoTask } from '@/stores/app';
+import { isAbortError, makeAbortError } from '@/utils/abort';
 
 /**
  * Заранее готовит описания для следующих фото, пока пользователь думает над текущим.
@@ -7,6 +8,9 @@ import type { PhotoTask } from '@/stores/app';
 export function useCaptionPrefetch(produce: (photo: PhotoTask) => Promise<string>) {
   const cache = new Map<number, Promise<string>>();
   let queue: Promise<unknown> = Promise.resolve();
+  // Каждый clear() переключает поколение: задачи, ждавшие в цепочке, увидят это
+  // и не будут дёргать модель после остановки
+  let generation = 0;
 
   return { schedule, take, clear };
 
@@ -17,9 +21,18 @@ export function useCaptionPrefetch(produce: (photo: PhotoTask) => Promise<string
       }
 
       console.log(`[Prefetch] В очередь фото ${photo.id}`);
-      const task = queue.then(() => produce(photo));
+      const gen = generation;
+      const task = queue.then(() => {
+        if (gen !== generation) {
+          throw makeAbortError();
+        }
+
+        return produce(photo);
+      });
       queue = task.catch((err) => {
-        console.warn(`[Prefetch] Не удалось подготовить описание для фото ${photo.id}`, err);
+        if (!isAbortError(err)) {
+          console.warn(`[Prefetch] Не удалось подготовить описание для фото ${photo.id}`, err);
+        }
       });
       cache.set(photo.id, task);
     }
@@ -36,6 +49,7 @@ export function useCaptionPrefetch(produce: (photo: PhotoTask) => Promise<string
   // Цепочку не трогаем: уже запущенный запрос продолжает выполняться, и новые задачи
   // должны встать за ним, иначе провайдер получит два запроса разом
   function clear(): void {
+    generation += 1;
     cache.clear();
   }
 }

@@ -3,6 +3,7 @@ import { ref, computed } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { delay, random } from 'es-toolkit';
 import { useCaptionPrefetch } from '@/composables/useCaptionPrefetch';
+import { isAbortError } from '@/utils/abort';
 
 export interface PhotoTask {
   id: number;
@@ -77,6 +78,8 @@ export type LmProvider = 'lmstudio' | 'strata';
 /** Адрес Strata по умолчанию, в настройках можно указать другой */
 export const DEFAULT_STRATA_BASE_URL = 'http://127.0.0.1:47831/v1';
 export const DEFAULT_STRATA_MODEL = 'swift-iq3_s';
+/** Модель LM Studio по умолчанию: подсказка в поле и значение сброса */
+export const DEFAULT_LMSTUDIO_MODEL = 'zai-org/glm-4.6v-flash';
 
 /** Приложение «vk.com»: его ID подставляется в окно входа по умолчанию */
 export const DEFAULT_VK_APP_ID = '6287487';
@@ -174,7 +177,7 @@ export const useAppStore = defineStore('app', () => {
     vkAlbumId: '',
     vkOwnerId: '',
     provider: 'lmstudio',
-    lmstudioModel: 'zai-org/glm-4.6v-flash',
+    lmstudioModel: DEFAULT_LMSTUDIO_MODEL,
     lmstudioToken: '',
     strataBaseUrl: DEFAULT_STRATA_BASE_URL,
     strataToken: '',
@@ -465,13 +468,30 @@ export const useAppStore = defineStore('app', () => {
               if (prepared) {
                 console.log(`[Prefetch] Берём заранее подготовленное описание для фото ${photo.id}`);
                 stage.value = 'generating';
-              }
+                try {
+                  caption = await prepared;
+                } catch (err) {
+                  if (isAbortError(err)) {
+                    throw err;
+                  }
 
-              caption = await (prepared ?? produceCaption(photo, setStage));
+                  // Фоновая подготовка сломалась - это не повод валить фото
+                  console.warn(`[Prefetch] Готовое описание для ${photo.id} не удалось, генерируем обычным путём`, err);
+                  caption = await produceCaption(photo, setStage);
+                }
+              } else {
+                caption = await produceCaption(photo, setStage);
+              }
             } catch (err) {
               generationError = err instanceof Error ? err.message : String(err);
               console.warn(`[AppStore] Initial generate error for ${photo.id}`, generationError);
             }
+          }
+
+          // Пока шёл запрос, нажали «Остановить»: поздний ответ - не ошибка
+          if (!isProcessing.value) {
+            photo.status = 'pending';
+            break;
           }
 
           if (!caption && !generationError) {
@@ -518,7 +538,10 @@ export const useAppStore = defineStore('app', () => {
                   photo.error = err instanceof Error ? err.message : String(err);
                   currentCaption = '';
                 } finally {
-                  photo.status = 'pending';
+                  // Ошибку генерации оставляем видимой: её показывает алерт в модалке
+                  if (photo.status !== 'error') {
+                    photo.status = 'pending';
+                  }
                   isRegenerating.value = false;
                 }
                 continue;
@@ -563,6 +586,7 @@ export const useAppStore = defineStore('app', () => {
           await waitUntil(saveNotBefore);
 
           if (!isProcessing.value) {
+            photo.status = 'pending';
             break;
           }
 
@@ -584,7 +608,8 @@ export const useAppStore = defineStore('app', () => {
             caption,
           });
 
-          photo.previousCaption = '';
+          // Прежнее описание нужно «Отменить»: сохраняем его до перезаписи
+          photo.previousCaption = photo.caption;
           photo.caption = caption;
           photo.status = 'completed';
           photo.error = undefined;
@@ -643,20 +668,6 @@ export const useAppStore = defineStore('app', () => {
 
   function stopProcessing(): void {
     isProcessing.value = false;
-    prefetch.clear();
-  }
-
-  function reset(): void {
-    photos.value = [];
-    isProcessing.value = false;
-    currentPhotoIndex.value = 0;
-    stats.value = { total: 0, processed: 0, failed: 0, skipped: 0 };
-    lastProcessedPhoto.value = null;
-    manualReview.value = null;
-    stage.value = 'idle';
-    waitSecondsLeft.value = 0;
-    savedThisRun.value = 0;
-    limitReached.value = false;
     prefetch.clear();
   }
 
@@ -747,7 +758,6 @@ export const useAppStore = defineStore('app', () => {
     stopProcessing,
     undoLastCaption,
     manualEditPhoto,
-    reset,
   };
 }, {
   persist: {

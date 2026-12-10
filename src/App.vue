@@ -71,7 +71,8 @@ const themeStore = useThemeStore();
 const isDark = computed(() => themeStore.isDark);
 const theme = computed(() => (themeStore.isDark ? darkTheme : null));
 
-// Синхронизируем настройки из Pinia (localStorage) в Rust AppState при старте
+// Синхронизируем настройки из Pinia (localStorage) в Rust AppState при старте:
+// localStorage - источник истины, Rust-store только зеркало
 onMounted(async () => {
   const appStore = useAppStore();
   const s = appStore.settings;
@@ -81,12 +82,10 @@ onMounted(async () => {
     console.error('[App] Не удалось передать User-Agent в бэкенд', e);
   });
 
-  if (s.vkToken) {
-    try {
-      await invoke('save_settings', { settings: toBackendSettings(s) });
-    } catch (e) {
-      console.error('Failed to sync settings to Rust:', e);
-    }
+  try {
+    await invoke('save_settings', { settings: toBackendSettings(s) });
+  } catch (e) {
+    console.error('Failed to sync settings to Rust:', e);
   }
 });
 

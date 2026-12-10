@@ -177,6 +177,7 @@
           <n-divider>Список фото ({{ photos.length }})</n-divider>
           <n-virtual-list
             :items="photos"
+            key-field="id"
             :item-size="64"
             style="max-height: 400px"
           >

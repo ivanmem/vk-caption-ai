@@ -529,7 +529,7 @@
             <n-button
                 size="large"
                 :disabled="!canQueue"
-                @click="handleAddToQueue"
+                @click="queueCurrentConfig('Текущий конфиг добавлен в очередь как новая задача')"
             >
               <template #icon>
                 <n-icon :component="QueueIcon"/>
@@ -623,8 +623,7 @@
               block
               type="primary"
               ghost
-              :disabled="!canCreateTask"
-              @click="handleCreateTask"
+              @click="queueCurrentConfig('Задача добавлена в очередь')"
           >
             <template #icon>
               <n-icon :component="AddIcon"/>
@@ -774,6 +773,8 @@ const organizerStore = useOrganizerStore();
 const appStore = useAppStore();
 const { loadingModels, modelOptions, handleModelsFetch } = useModels(() => ({
   provider: appStore.settings.provider,
+  baseUrl: appStore.settings.strataBaseUrl,
+  token: appStore.settings.strataToken,
 }));
 const {
   settings, templateSettings, effectiveSettings, images, isProcessing, isRunningActive, isGeneratingFolders,
@@ -843,9 +844,6 @@ const templateNonEmptyFoldersCount = computed(() => {
 
 /** Поля формы блокируются, только если открыта задача и она именно сейчас выполняется. */
 const formDisabled = computed(() => isRunningActive.value);
-
-/** Можно ли создать новую задачу прямо сейчас. */
-const canCreateTask = computed(() => true);
 
 const canStart = computed(() => {
   if (isRunningActive.value) {
@@ -1101,16 +1099,10 @@ async function handleGenerateFoldersForTemplate(mode: 'replace' | 'merge'): Prom
   }
 }
 
-function handleCreateTask(): void {
-  const id = organizerStore.createTaskFromCurrent({activate: true, useTemplate: useTemplateMode.value});
-  message.success('Задача добавлена в очередь');
-  console.log('[OrganizerView] Created task', id);
-}
-
-function handleAddToQueue(): void {
-  const id = organizerStore.createTaskFromCurrent({activate: true, useTemplate: useTemplateMode.value});
-  message.success('Текущий конфиг добавлен в очередь как новая задача');
-  console.log('[OrganizerView] Snapshot added to queue', id);
+function queueCurrentConfig(feedback: string): void {
+  const id = organizerStore.createTaskFromCurrent({ activate: true, useTemplate: useTemplateMode.value });
+  message.success(feedback);
+  console.log('[OrganizerView] Task queued', id);
 }
 
 function handleSelectTask(id: string): void {

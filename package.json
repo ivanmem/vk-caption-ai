@@ -1,7 +1,7 @@
 {
   "name": "vk-caption-ai",
   "version": "0.8.0",
-  "description": "Tauri приложение для автогенерации описаний к фото VK через LMStudio",
+  "description": "Tauri приложение для автогенерации описаний к фото VK через LM Studio или Strata",
   "type": "module",
   "scripts": {
     "tauri": "tauri",
@@ -15,7 +15,6 @@
   "dependencies": {
     "@tauri-apps/api": "^2.10.1",
     "@tauri-apps/plugin-dialog": "^2.7.0",
-    "@tauri-apps/plugin-store": "^2.4.2",
     "@vueuse/core": "^15.0.0",
     "es-toolkit": "^1.53.2",
     "pinia": "^3.0.4",

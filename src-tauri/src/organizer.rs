@@ -123,25 +123,25 @@ pub async fn organizer_classify_image(
         let raw_bytes = std::fs::read(&file_path)
             .map_err(|e| format!("Не удалось прочитать файл «{}»: {}", file_path, e))?;
 
-        let (jpeg_bytes, used_resize) = match prepare_image_jpeg(&raw_bytes, MAX_IMAGE_SIDE) {
-            Ok(b) => (b, true),
+        let (image_bytes, mime, reencoded) = match prepare_image_jpeg(&raw_bytes, MAX_IMAGE_SIDE) {
+            Ok(bytes) => (bytes, "image/jpeg", true),
             Err(e) => {
                 println!(
                     "[organizer] не удалось пережать «{}»: {} → шлём как есть",
                     file_path, e
                 );
-                (raw_bytes, false)
+                (raw_bytes, mime_for_path(&file_path), false)
             }
         };
 
-        let b64 = general_purpose::STANDARD.encode(&jpeg_bytes);
+        let b64 = general_purpose::STANDARD.encode(&image_bytes);
         println!(
-            "[organizer] {} resized={}, payload bytes (jpeg)={}",
+            "[organizer] {} reencoded={}, payload bytes={}",
             file_path,
-            used_resize,
-            jpeg_bytes.len()
+            reencoded,
+            image_bytes.len()
         );
-        format!("data:image/jpeg;base64,{}", b64)
+        format!("data:{};base64,{}", mime, b64)
     };
 
     let system_prompt = build_system_prompt(&folders, &user_rules);
@@ -352,7 +352,8 @@ fn prepare_image_jpeg_with(bytes: &[u8], max_side: u32, quality: u8) -> Result<V
     Ok(out)
 }
 
-/// Удаляет недопустимые в имени папки символы Windows/POSIX, схлопывает пробелы.
+/// Удаляет недопустимые в имени папки символы Windows/POSIX и обрезает пробелы
+/// с точками по краям. Пробелы внутри имени не схлопываются.
 fn sanitize_folder_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
@@ -365,7 +366,44 @@ fn sanitize_folder_name(name: &str) -> String {
         }
     }
     let trimmed = out.trim().trim_matches('.').to_string();
-    trimmed
+
+    // Windows не даёт создать папку с именем устройства даже с расширением
+    let stem = trimmed.split('.').next().unwrap_or_default();
+    if is_windows_reserved(stem) {
+        format!("_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
+/// Зарезервированные имена Windows: CON, PRN, AUX, NUL, COM1-9, LPT1-9.
+fn is_windows_reserved(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// MIME по расширению — на случай, когда картинку не удалось пережать
+/// и отправляются исходные байты.
+fn mime_for_path(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "heic" | "heif" => "image/heic",
+        _ => "image/jpeg",
+    }
 }
 
 fn build_system_prompt(folders: &[String], user_rules: &str) -> String {
@@ -509,6 +547,10 @@ fn parse_folders(raw: &str) -> Option<Vec<String>> {
             }
             depth += 1;
         } else if c == ']' {
+            // Случайная закрывающая скобка до массива не должна ломать поиск
+            if depth == 0 {
+                continue;
+            }
             depth -= 1;
             if depth == 0 {
                 if let Some(s) = start {
@@ -588,4 +630,33 @@ fn normalize(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mime_for_path, sanitize_folder_name};
+
+    #[test]
+    fn sanitize_replaces_forbidden_chars() {
+        assert_eq!(sanitize_folder_name(r#"a<b>c:d"e/f\g|h?i*j"#), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(sanitize_folder_name("  ..имя..  "), "имя");
+        // Внутренние пробелы не схлопываются
+        assert_eq!(sanitize_folder_name("два  слова"), "два  слова");
+    }
+
+    #[test]
+    fn sanitize_protects_reserved_names() {
+        assert_eq!(sanitize_folder_name("CON"), "_CON");
+        assert_eq!(sanitize_folder_name("com1.photos"), "_com1.photos");
+        assert_eq!(sanitize_folder_name("COM10"), "COM10");
+        assert_eq!(sanitize_folder_name("CONSOLE"), "CONSOLE");
+    }
+
+    #[test]
+    fn mime_by_extension() {
+        assert_eq!(mime_for_path("a.PNG"), "image/png");
+        assert_eq!(mime_for_path("a.webp"), "image/webp");
+        assert_eq!(mime_for_path("a.heic"), "image/heic");
+        assert_eq!(mime_for_path("a.unknown"), "image/jpeg");
+    }
 }

@@ -2,12 +2,14 @@ use base64::{engine::general_purpose, Engine as _};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_store::StoreExt;
 
 use crate::llm::{self, LmConfig, LmProvider, DEFAULT_STRATA_BASE_URL, DEFAULT_STRATA_MODEL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub vk_token: String,
     pub vk_album_id: String,
@@ -65,7 +67,7 @@ impl Default for AppSettings {
             vk_album_id: String::new(),
             vk_owner_id: String::new(),
             provider: LmProvider::default(),
-            lmstudio_model: "google/gemma-3-12b".to_string(),
+            lmstudio_model: "zai-org/glm-4.6v-flash".to_string(),
             lmstudio_token: String::new(),
             strata_base_url: DEFAULT_STRATA_BASE_URL.to_string(),
             strata_token: String::new(),
@@ -122,10 +124,12 @@ const USER_AGENT: &str = concat!(
 );
 
 fn build_client(user_agent: &str) -> Client {
-    // Используем стандартный клиент с таймаутами.
-    // Принудительный HTTP/1.1 мог вызвать проблемы с VK API.
+    // Таймауты явные: без них запрос к неотвечающему серверу висит вечно.
+    // Общий таймаут большой, потому что локальный vision-инференс может идти минутами.
     Client::builder()
         .user_agent(user_agent)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(600))
         .build()
         .unwrap_or_else(|_| Client::new())
 }
@@ -166,14 +170,22 @@ pub fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
 
 #[tauri::command]
 pub fn save_settings(app: AppHandle, state: State<AppState>, settings: AppSettings) -> Result<(), String> {
-    let mut current = state.settings.lock().map_err(|e| e.to_string())?;
-    *current = settings.clone();
-    drop(current);
+    // Сначала диск, потом память: если запись не удалась, фронт и Rust остаются
+    // на одних и тех же старых значениях, а ошибка видна в UI
     if let Some(store) = app.get_store("settings") {
         let json = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
         store.set("app_settings", json);
-        let _ = store.save();
+        store
+            .save()
+            .map_err(|e| format!("Не удалось сохранить настройки на диск: {e}"))?;
+    } else {
+        // Плагин store подключён всегда: сюда попадаем только при сбое инициализации.
+        // Консоли у GUI-процесса нет, это лог для разработчика.
+        eprintln!("[settings] store недоступен, настройки применены только на эту сессию");
     }
+
+    let mut current = state.settings.lock().map_err(|e| e.to_string())?;
+    *current = settings;
     Ok(())
 }
 
@@ -196,9 +208,15 @@ pub async fn load_photos_without_caption(state: State<'_, AppState>) -> Result<V
         return Err("Album ID не заполнен. Перейдите в Настройки и сохраните ID альбома.".to_string());
     }
 
-    let client_ref = &state.client();
-    
-    let fetch_batch = |offset: u64| {
+    let client = state.client();
+
+    // VK отдаёт не больше 1000 фото за запрос: забираем все страницы, иначе
+    // альбом больше тысячи теряет середину
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut total_count = 0u64;
+    let mut offset = 0u64;
+
+    loop {
         let mut params = vec![
             ("album_id", album_id.clone()),
             ("access_token", vk_token.clone()),
@@ -209,67 +227,48 @@ pub async fn load_photos_without_caption(state: State<'_, AppState>) -> Result<V
         if !owner_id.is_empty() {
             params.push(("owner_id", owner_id.clone()));
         }
-        if rev_order {
-            params.push(("rev", "1".to_string()));
+
+        let resp = client
+            .get("https://api.vk.com/method/photos.get")
+            .query(&params)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка соединения с VK: {}", e))?;
+
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Ошибка парсинга ответа VK: {}", e))?;
+
+        if let Some((code, msg)) = vk_error_parts(&json) {
+            return Err(vk_error_message(&client, &vk_token, code, &msg).await);
         }
-        
-        let client = client_ref.clone();
-        async move {
-            client.get("https://api.vk.com/method/photos.get")
-                .query(&params)
-                .send()
-                .await
-        }
-    };
 
-    let resp = fetch_batch(0).await
-        .map_err(|e| format!("Ошибка соединения с VK: {}", e))?;
+        let page = json["response"]["items"]
+            .as_array()
+            .ok_or_else(|| "Неверный формат ответа VK".to_string())?
+            .clone();
+        total_count = json["response"]["count"].as_u64().unwrap_or(total_count);
 
-    let mut json: serde_json::Value = resp.json().await
-        .map_err(|e| format!("Ошибка парсинга ответа VK: {}", e))?;
+        let fetched = page.len() as u64;
+        items.extend(page);
+        offset += fetched;
 
-    if let Some((code, msg)) = vk_error_parts(&json) {
-        return Err(vk_error_message(&state.client(), &vk_token, code, &msg).await);
-    }
-
-    let items_array = json["response"]["items"].as_array()
-        .ok_or_else(|| "Неверный формат ответа VK".to_string())?;
-
-    let mut items = items_array.clone();
-    let total_count = json["response"]["count"].as_u64().unwrap_or(0);
-
-    // Если запрошен обратный порядок и альбом большой
-    if rev_order && total_count > items.len() as u64 {
-        let first_date = items.first().and_then(|i| i["date"].as_i64()).unwrap_or(0);
-        let last_date = items.last().and_then(|i| i["date"].as_i64()).unwrap_or(0);
-        
-        // Если API вернул начало альбома (старые фото)
-        if first_date <= last_date {
-            let offset = total_count.saturating_sub(1000);
-            if offset > 0 {
-                let resp = fetch_batch(offset).await
-                    .map_err(|e| format!("Ошибка повторного запроса к VK: {}", e))?;
-                json = resp.json().await
-                    .map_err(|e| format!("Ошибка парсинга повторного ответа VK: {}", e))?;
-                
-                items = json["response"]["items"].as_array()
-                    .ok_or_else(|| "Ошибка при получении последней страницы фото".to_string())?
-                    .clone();
-            }
+        if fetched == 0 || offset >= total_count {
+            break;
         }
     }
 
-    // Реверсируем, если даты в наборе идут от старых к новым
-    if rev_order && items.len() > 1 {
-        let first_date = items.first().and_then(|i| i["date"].as_i64()).unwrap_or(0);
-        let last_date = items.last().and_then(|i| i["date"].as_i64()).unwrap_or(0);
-        if first_date < last_date {
-            items.reverse();
-        }
+    // Порядок задаём явно: чекбокс «сначала новые» должен что-то менять,
+    // а не зависеть от трактовки rev сервером
+    items.sort_by_key(|item| item["date"].as_i64().unwrap_or(0));
+    if rev_order {
+        items.reverse();
     }
 
     let total = items.len();
     let mut photos = Vec::new();
+    let mut skipped_no_sizes = 0usize;
 
     for item in items {
         let text = item["text"].as_str().unwrap_or("");
@@ -285,12 +284,24 @@ pub async fn load_photos_without_caption(state: State<'_, AppState>) -> Result<V
                 }).collect()
             }).unwrap_or_default();
 
+            let image_url = get_optimal_size(&sizes);
+            let thumb_url = get_thumb_size(&sizes);
+            if image_url.is_empty() && thumb_url.is_empty() {
+                skipped_no_sizes += 1;
+                // В логе только id и альбом: без пути и URL
+                println!(
+                    "[vk] фото {} из альбома {} без доступных размеров, пропущено",
+                    item["id"], item["album_id"]
+                );
+                continue;
+            }
+
             photos.push(PhotoTask {
                 id: item["id"].as_u64().unwrap_or(0),
                 owner_id: item["owner_id"].as_i64().unwrap_or(0),
                 album_id: item["album_id"].as_u64().unwrap_or(0),
-                image_url: get_optimal_size(&sizes),
-                thumb_url: get_thumb_size(&sizes),
+                image_url,
+                thumb_url,
                 caption: text.to_string(),
                 status: "pending".into(),
                 error: None,
@@ -299,10 +310,15 @@ pub async fn load_photos_without_caption(state: State<'_, AppState>) -> Result<V
     }
 
     if photos.is_empty() && total > 0 {
-        return Err(format!(
-            "Все {} фото в альбоме уже имеют описания.",
-            total
-        ));
+        return Err(if skipped_no_sizes > 0 {
+            format!(
+                "Нет фото для обработки: {} без доступных размеров, {} уже с описаниями.",
+                skipped_no_sizes,
+                total - skipped_no_sizes
+            )
+        } else {
+            format!("Все {} фото в альбоме уже имеют описания.", total_count)
+        });
     }
 
     if total == 0 {
@@ -353,7 +369,7 @@ pub async fn generate_caption(state: State<'_, AppState>, image_url: String, sys
         let raw = llm::chat(&client, &cfg, &system_msg, &user_text, &image_content_url, &image_url).await?;
         let caption = parse_caption(&raw);
 
-    if !caption.is_empty() && caption.contains('"') {
+        if !caption.is_empty() {
             return Ok(caption);
         }
 
@@ -428,7 +444,8 @@ pub async fn list_models(
         LmConfig::for_browsing(&s, provider, base_url.as_deref(), token.as_deref())
     };
 
-    llm::list_models(&state.client(), &cfg).await
+    let client = state.client();
+    llm::list_models(&client, &cfg).await
 }
 
 /// Скачивает картинку и кодирует её в data-URL. В режиме "path" модель получает только ссылку.
@@ -448,9 +465,23 @@ async fn fetch_image_data_url(state: &State<'_, AppState>, image_url: &str, imag
         }
     }
 
-    let bytes = state.client().get(image_url).send().await.map_err(|e| e.to_string())?
-        .bytes().await.map_err(|e| e.to_string())?;
-    let data_url = format!("data:image/jpeg;base64,{}", general_purpose::STANDARD.encode(&bytes));
+    let resp = state.client().get(image_url).send().await
+        .map_err(|e| format!("Не удалось скачать картинку: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Не удалось скачать картинку: HTTP {status}"));
+    }
+
+    // Тип берём из ответа: VK отдаёт jpeg, но полагаться на это нельзя
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.starts_with("image/"))
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let bytes = resp.bytes().await.map_err(|e| format!("Не удалось прочитать картинку: {e}"))?;
+    let data_url = format!("data:{content_type};base64,{}", general_purpose::STANDARD.encode(&bytes));
 
     let mut cached = state.last_image.lock().map_err(|e| e.to_string())?;
     *cached = Some((image_url.to_string(), data_url.clone()));
@@ -591,13 +622,16 @@ fn parse_caption(raw: &str) -> String {
         }
 
         // Безопасное ограничение по символам (не по байтам!), чтобы не упасть на русских буквах
-        return format!("\"{}\"", trimmed.chars().take(100).collect::<String>());
+        return json_quote(&trimmed.chars().take(100).collect::<String>());
     }
 
-    let result = items.iter().map(|s| format!("\"{}\"", s)).collect::<Vec<_>>().join(",\n");
+    items.iter().map(|s| json_quote(s)).collect::<Vec<_>>().join(",\n")
+}
 
-    result
-
+/// Строка как JSON-литерал: кавычки, бэкслэши и переводы строк не ломают ревью,
+/// которое собирает описание обратно в JSON-массив.
+fn json_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// Максимум по промпту: текст + 3 тега + имя персонажа + эмодзи
@@ -614,6 +648,8 @@ fn extract_items(raw: &str) -> Vec<String> {
     for (i, &c) in chars.iter().enumerate() {
         if c == '[' { if depth == 0 { start = Some(i); } depth += 1; }
         else if c == ']' {
+            // Случайная закрывающая скобка до массива не должна ломать поиск
+            if depth == 0 { continue; }
             depth -= 1;
             if depth == 0 {
                 if let Some(s) = start {
@@ -630,7 +666,7 @@ fn extract_items(raw: &str) -> Vec<String> {
         }
     }
 
-    // Fallback: извлекаем строки в кавычках (включая «», "", "")
+    // Fallback: извлекаем строки в двойных кавычках
     let mut items: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     // Простой парсер по парам кавычек ASCII
@@ -692,10 +728,16 @@ fn vk_auth_url(client_id: &str) -> Result<Url, String> {
         return Err("Укажите ID приложения VK".to_string());
     }
 
-    Url::parse(&format!(
-        "https://oauth.vk.com/authorize?client_id={client_id}&scope=65540&redirect_uri=https://oauth.vk.com/blank.html&display=page&response_type=token&revoke=1"
-    ))
-    .map_err(|e| e.to_string())
+    let mut url = Url::parse("https://oauth.vk.com/authorize").map_err(|e| e.to_string())?;
+    url.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("scope", "65540")
+        .append_pair("redirect_uri", "https://oauth.vk.com/blank.html")
+        .append_pair("display", "page")
+        .append_pair("response_type", "token")
+        .append_pair("revoke", "1");
+
+    Ok(url)
 }
 
 /// Вход во ВКонтакте прямо в приложении: токен выдаётся тому же вебвью, чей
@@ -770,7 +812,7 @@ pub async fn vk_login(app: AppHandle, client_id: String) -> Result<String, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{token_from_redirect, Url};
+    use super::{get_optimal_size, get_thumb_size, parse_caption, token_from_redirect, vk_auth_url, Url};
 
     fn redirect(tail: &str) -> Url {
         Url::parse(&format!("https://oauth.vk.com/blank.html{tail}")).unwrap()
@@ -794,5 +836,32 @@ mod tests {
             "Отказ"
         );
         assert!(token_from_redirect(&redirect("")).is_err());
+    }
+
+    #[test]
+    fn auth_url_escapes_client_id() {
+        let url = vk_auth_url("1&2").unwrap();
+        assert!(url.query().unwrap().contains("client_id=1%262"));
+
+        let url = vk_auth_url("6287487").unwrap();
+        let client_id = url
+            .query_pairs()
+            .find(|(key, _)| key == "client_id")
+            .unwrap()
+            .1;
+        assert_eq!(client_id, "6287487");
+    }
+
+    #[test]
+    fn caption_items_are_json_quoted() {
+        let out = parse_caption(r#"["он сказал \"да\"", "строка\nвторая"]"#);
+        let parsed: Vec<String> = serde_json::from_str(&format!("[{out}]")).unwrap();
+        assert_eq!(parsed, vec!["он сказал \"да\"", "строка\nвторая"]);
+    }
+
+    #[test]
+    fn empty_size_list_does_not_panic() {
+        assert_eq!(get_optimal_size(&[]), "");
+        assert_eq!(get_thumb_size(&[]), "");
     }
 }

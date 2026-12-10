@@ -1,8 +1,7 @@
 [package]
 name = "vk-caption-ai"
-version = "2.0.0"
-description = "Tauri приложение для автогенерации описаний к фото VK"
-authors = ["you"]
+version = "0.8.0"
+description = "Tauri приложение для автогенерации описаний к фото VK через LM Studio или Strata"
 edition = "2024"
 
 [build-dependencies]

@@ -512,10 +512,10 @@ import {
   ShieldCheckmarkOutline as CheckIcon,
 } from "@vicons/ionicons5";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings } from "@/stores/app";
 import {
   useAppStore,
   toBackendSettings,
+  type AppSettings,
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_REVIEW_PROMPT,
   DEFAULT_REVIEW_RETRIES,
@@ -526,6 +526,8 @@ import {
   DEFAULT_MAX_SAVES_PER_RUN,
   DEFAULT_STRATA_BASE_URL,
   DEFAULT_STRATA_MODEL,
+  DEFAULT_LMSTUDIO_MODEL,
+  DEFAULT_VK_APP_ID,
 } from "@/stores/app";
 import { useModels } from "@/composables/useModels";
 
@@ -559,7 +561,7 @@ const modelField = computed(() =>
   isStrata.value ? "strataModel" : "lmstudioModel",
 );
 const modelPlaceholder = computed(() =>
-  isStrata.value ? DEFAULT_STRATA_MODEL : "google/gemma-3-12b",
+  isStrata.value ? DEFAULT_STRATA_MODEL : DEFAULT_LMSTUDIO_MODEL,
 );
 
 const formRef = ref<FormInst | null>(null);
@@ -678,6 +680,14 @@ async function handleSave(): Promise<boolean> {
   saving.value = true;
   try {
     await formRef.value?.validate();
+
+    // Поле модели общее для двух провайдеров, поэтому правило проверяется здесь
+    if (!modelDraft.value.trim()) {
+      activeTab.value = "model";
+      message.error("Укажите модель");
+      return false;
+    }
+
     const s = appStore.settings;
     const systemPrompt =
       systemPromptDraft.value.trim() || DEFAULT_SYSTEM_PROMPT;
@@ -733,10 +743,11 @@ function confirmReset(): void {
 function handleReset(): void {
   appStore.settings = {
     vkToken: "",
+    vkAppId: DEFAULT_VK_APP_ID,
     vkAlbumId: "",
     vkOwnerId: "",
     provider: "lmstudio",
-    lmstudioModel: "google/gemma-3-12b",
+    lmstudioModel: DEFAULT_LMSTUDIO_MODEL,
     lmstudioToken: "",
     strataBaseUrl: DEFAULT_STRATA_BASE_URL,
     strataToken: "",
@@ -842,25 +853,36 @@ function confirmLeave(): Promise<boolean> {
 function fetchJsonp<T>(url: string, callbackName: string): Promise<T> {
   return new Promise((resolve, reject) => {
     const script = document.createElement("script");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      script.remove();
+      delete (window as unknown as Record<string, (data: T) => void>)[
+        callbackName
+      ];
+    };
 
     (window as unknown as Record<string, (data: T) => void>)[callbackName] = (
       data: T,
     ) => {
+      cleanup();
       resolve(data);
-      document.body.removeChild(script);
-      delete (window as unknown as Record<string, (data: T) => void>)[
-        callbackName
-      ];
     };
 
     script.src = url;
     script.onerror = () => {
+      cleanup();
       reject(new Error("JSONP failed"));
-      document.body.removeChild(script);
-      delete (window as unknown as Record<string, (data: T) => void>)[
-        callbackName
-      ];
     };
+
+    // VK может не ответить вовсе: без таймаута кнопки остаются в загрузке навсегда
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("VK не ответил за 20 секунд"));
+    }, 20_000);
 
     document.body.appendChild(script);
   });

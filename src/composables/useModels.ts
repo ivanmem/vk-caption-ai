@@ -10,12 +10,15 @@ export interface ModelsTarget {
 }
 
 /**
- * Список моделей выбранного провайдера (LM Studio или Strata) — подсказки в поле «Модель».
+ * Список моделей выбранного провайдера (LM Studio или Strata) - подсказки в поле «Модель».
  * Адрес и токен Strata передаются как в форме: их могли сменить и не нажать «Сохранить».
  */
 export function useModels(target: MaybeRefOrGetter<ModelsTarget>) {
   const loadingModels = ref(false);
   const availableModels = ref<string[]>([]);
+  // Номер последнего запроса: ответ старого провайдера не должен перезаписать новый
+  let requestSeq = 0;
+  let lastProvider: LmProvider | null = null;
 
   const modelOptions = computed(() =>
     availableModels.value.map((m) => ({
@@ -25,12 +28,16 @@ export function useModels(target: MaybeRefOrGetter<ModelsTarget>) {
   );
 
   async function handleModelsFetch(): Promise<void> {
-    if (loadingModels.value) {
-      return;
-    }
-
-    loadingModels.value = true;
     const current = toValue(target);
+
+    // Список принадлежит провайдеру: при смене старый не показываем
+    if (lastProvider !== null && lastProvider !== current.provider) {
+      availableModels.value = [];
+    }
+    lastProvider = current.provider;
+
+    const seq = ++requestSeq;
+    loadingModels.value = true;
 
     try {
       const models = await invoke<string[]>('list_models', {
@@ -39,14 +46,17 @@ export function useModels(target: MaybeRefOrGetter<ModelsTarget>) {
         token: current.token ?? null,
       });
 
-      // Пока ждали ответ, провайдер мог смениться: списки разных провайдеров не смешиваем
-      if (toValue(target).provider === current.provider) {
+      if (seq === requestSeq) {
         availableModels.value = models;
       }
     } catch (e) {
-      console.warn(`Не удалось получить список моделей (${current.provider}):`, e);
+      if (seq === requestSeq) {
+        console.warn(`Не удалось получить список моделей (${current.provider}):`, e);
+      }
     } finally {
-      loadingModels.value = false;
+      if (seq === requestSeq) {
+        loadingModels.value = false;
+      }
     }
   }
 

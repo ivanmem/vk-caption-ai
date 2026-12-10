@@ -106,14 +106,14 @@ impl LmConfig {
 
     fn chat_url(&self) -> String {
         match self.provider {
-            LmProvider::LmStudio => format!("{LMSTUDIO_BASE_URL}/api/v1/chat"),
+            LmProvider::LmStudio => format!("{}/api/v1/chat", self.base_url),
             LmProvider::Strata => format!("{}/chat/completions", self.base_url),
         }
     }
 
     fn models_url(&self) -> String {
         match self.provider {
-            LmProvider::LmStudio => format!("{LMSTUDIO_BASE_URL}/v1/models"),
+            LmProvider::LmStudio => format!("{}/v1/models", self.base_url),
             LmProvider::Strata => format!("{}/models", self.base_url),
         }
     }
@@ -249,17 +249,13 @@ fn parse_integrations(raw: &str) -> Result<serde_json::Value, String> {
 fn openai_body(cfg: &LmConfig, system_prompt: &str, user_text: &str, image_data_url: &str, image_url: &str) -> serde_json::Value {
     let mut content = vec![serde_json::json!({"type": "text", "text": user_text})];
 
-    // Strata скачивает картинку сама, но только по http-ссылке: путь на диске ей не подходит
-    let image = if !image_data_url.is_empty() {
-        image_data_url
-    } else if image_url.starts_with("http") {
-        image_url
-    } else {
-        ""
-    };
-
-    if !image.is_empty() {
-        content.push(serde_json::json!({"type": "image_url", "image_url": {"url": image}}));
+    // Strata скачивает картинку сама, но только по http-ссылке: путь на диске ей не подходит.
+    // В смешанном режиме отправляем и data-URL, и ссылку.
+    if !image_data_url.is_empty() {
+        content.push(serde_json::json!({"type": "image_url", "image_url": {"url": image_data_url}}));
+    }
+    if image_url.starts_with("http") && (image_data_url.is_empty() || cfg.image_mode == "mixed") {
+        content.push(serde_json::json!({"type": "image_url", "image_url": {"url": image_url}}));
     }
 
     serde_json::json!({
@@ -289,4 +285,73 @@ pub(crate) fn truncate_for_log(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     out.push_str("…[truncated]");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(provider: LmProvider) -> LmConfig {
+        let base_url = match provider {
+            LmProvider::LmStudio => LMSTUDIO_BASE_URL.to_string(),
+            LmProvider::Strata => "http://127.0.0.1:1234/v1".to_string(),
+        };
+
+        LmConfig {
+            provider,
+            base_url,
+            model: "test-model".to_string(),
+            temperature: 0.0,
+            image_mode: "direct".to_string(),
+            token: String::new(),
+            integrations: String::new(),
+        }
+    }
+
+    #[test]
+    fn strata_base_is_normalized() {
+        assert_eq!(strata_base(""), DEFAULT_STRATA_BASE_URL);
+        assert_eq!(strata_base("   "), DEFAULT_STRATA_BASE_URL);
+        assert_eq!(strata_base("http://127.0.0.1:47831/v1/"), "http://127.0.0.1:47831/v1");
+        assert_eq!(strata_base("http://127.0.0.1:47831"), "http://127.0.0.1:47831/v1");
+        assert_eq!(strata_base("http://127.0.0.1:47831/v1"), "http://127.0.0.1:47831/v1");
+    }
+
+    #[test]
+    fn urls_differ_by_provider() {
+        let lm = cfg(LmProvider::LmStudio);
+        assert_eq!(lm.chat_url(), "http://localhost:1234/api/v1/chat");
+        assert_eq!(lm.models_url(), "http://localhost:1234/v1/models");
+
+        let strata = cfg(LmProvider::Strata);
+        assert_eq!(strata.chat_url(), "http://127.0.0.1:1234/v1/chat/completions");
+        assert_eq!(strata.models_url(), "http://127.0.0.1:1234/v1/models");
+    }
+
+    fn image_urls(cfg: &LmConfig, image_data_url: &str, image_url: &str) -> Vec<String> {
+        let body = openai_body(cfg, "system", "text", image_data_url, image_url);
+        body["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|part| part["image_url"]["url"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn mixed_mode_sends_both_images() {
+        let mut c = cfg(LmProvider::Strata);
+        let data = "data:image/jpeg;base64,AAA";
+        let link = "https://example.com/a.jpg";
+
+        c.image_mode = "mixed".to_string();
+        assert_eq!(image_urls(&c, data, link), vec![data, link]);
+
+        c.image_mode = "direct".to_string();
+        assert_eq!(image_urls(&c, data, link), vec![data]);
+
+        c.image_mode = "path".to_string();
+        assert_eq!(image_urls(&c, "", link), vec![link]);
+        assert!(image_urls(&c, "", "C:\\photo.jpg").is_empty());
+    }
 }
